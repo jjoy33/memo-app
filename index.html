@@ -23,6 +23,7 @@
   <div class="auth-card">
     <h1>메모<span>.</span></h1>
     <p class="auth-sub">폰과 PC에서 같은 메모를 씁니다. 한 번 로그인하면 계속 유지됩니다.</p>
+    <div class="auth-lost" id="authLost" role="status" hidden></div>
     <form id="authForm" autocomplete="on">
       <label for="aEmail">이메일</label>
       <input id="aEmail" type="email" autocomplete="username" required>
@@ -31,6 +32,7 @@
       <button type="submit" class="save wide" id="aSubmit">로그인</button>
       <p class="auth-msg" id="authMsg" role="status"></p>
     </form>
+    <button type="button" class="linklike" id="pwForgot">비밀번호를 잊으셨나요?</button>
     <button type="button" class="linklike" id="authToggle">처음이신가요? 계정 만들기</button>
   </div>
 </section>
@@ -112,6 +114,23 @@
     <div class="empty"><strong>메모를 불러오는 중입니다</strong></div>
   </main>
 </div>
+
+<!-- v5.24: 비밀번호 재설정 메일 링크로 들어왔을 때 새 비밀번호 정하기 -->
+<dialog id="pwDlg" class="pw-dlg" aria-labelledby="pwDlgTitle">
+  <h2 id="pwDlgTitle">새 비밀번호 정하기</h2>
+  <form id="pwForm">
+    <input id="pwUser" type="email" autocomplete="username" readonly hidden>
+    <label for="pwNew">새 비밀번호 (6자 이상)</label>
+    <input id="pwNew" type="password" autocomplete="new-password" minlength="6" required>
+    <label for="pwNew2">한 번 더 입력</label>
+    <input id="pwNew2" type="password" autocomplete="new-password" minlength="6" required>
+    <p class="auth-msg" id="pwMsg" role="status"></p>
+    <div class="dlg-row">
+      <button type="button" class="btn" id="pwCancel">나중에</button>
+      <button type="submit" class="btn primary" id="pwSave">저장</button>
+    </div>
+  </form>
+</dialog>
 
 <dialog id="exportDlg">
   <h2>텍스트로 내보내기</h2>

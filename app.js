@@ -20,6 +20,11 @@ const ICON = {
 const cfg = window.MEMO_CONFIG || {};
 const configured = /^https:\/\//.test(cfg.SUPABASE_URL || "") && (cfg.SUPABASE_ANON_KEY || "").length > 30;
 if (!configured || !window.supabase) { $("#setupView").hidden = false; return; }
+// v5.24: 로그인이 풀렸을 때 이유를 알려 주려고, 앱을 열 때 이 기기에 로그인 정보가 남아 있었는지 먼저 확인해 둠
+//        (Supabase가 로그인 정보를 지우기 전에 읽어야 해서 createClient보다 앞에 둠)
+const AUTH_KEY = "sb-" + new URL(cfg.SUPABASE_URL).hostname.split(".")[0] + "-auth-token";
+const hadTokenAtStart = (() => { try { return !!localStorage.getItem(AUTH_KEY); } catch (e) { return false; } })();
+const recoveryInUrl = /type=recovery/.test(location.hash + location.search);
 const sb = window.supabase.createClient(cfg.SUPABASE_URL, cfg.SUPABASE_ANON_KEY, {
   auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true }
 });
@@ -132,22 +137,112 @@ $("#authForm").addEventListener("submit", async (e) => {
       !navigator.onLine ? "인터넷 연결을 확인해 주세요." : "로그인하지 못했습니다: " + m);
   } finally { $("#aSubmit").disabled = false; }
 });
+/* ---------------- v5.24: 비밀번호 찾기 ----------------
+   메일 링크를 누르면 이 앱으로 돌아와(PASSWORD_RECOVERY) 새 비밀번호 창이 뜸 */
+let pwRecovery = recoveryInUrl;
+$("#pwForgot").onclick = async () => {
+  const email = $("#aEmail").value.trim();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { setAuthMsg("위 이메일 칸에 가입한 이메일을 먼저 적어 주세요."); $("#aEmail").focus(); return; }
+  const b = $("#pwForgot"); b.disabled = true; setAuthMsg("");
+  try {
+    const { error } = await sb.auth.resetPasswordForEmail(email, { redirectTo: location.origin + location.pathname });
+    if (error) throw error;
+    setAuthMsg("비밀번호 재설정 메일을 보냈어요. 메일의 링크를 누르면 새 비밀번호를 정하는 창이 떠요. (메일이 안 보이면 스팸함도 확인해 주세요)", true);
+  } catch (err) {
+    const m = String(err.message || "");
+    setAuthMsg(/rate|seconds|too many/i.test(m) ? "메일을 너무 자주 보냈어요. 잠시 뒤 다시 눌러 주세요." :
+      !navigator.onLine ? "인터넷 연결을 확인해 주세요." : "메일을 보내지 못했습니다: " + m);
+  } finally { b.disabled = false; }
+};
+function openPwDlg() {
+  const d = $("#pwDlg"); if (d.open) return;
+  $("#pwUser").value = lsGet("memo-last-email", "") || "";
+  $("#pwNew").value = ""; $("#pwNew2").value = ""; $("#pwMsg").textContent = "";
+  d.showModal(); $("#pwNew").focus();
+}
+function endRecovery() {
+  pwRecovery = false;
+  if (/access_token|type=recovery/.test(location.hash + location.search)) history.replaceState(null, "", location.pathname);
+}
+$("#pwCancel").onclick = () => { $("#pwDlg").close(); endRecovery(); };
+$("#pwForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const a = $("#pwNew").value, b = $("#pwNew2").value, msg = $("#pwMsg");
+  msg.classList.remove("ok");
+  if (a.length < 6) { msg.textContent = "6자 이상으로 정해 주세요."; return; }
+  if (a !== b) { msg.textContent = "두 칸의 비밀번호가 서로 달라요."; return; }
+  const btn = $("#pwSave"); btn.disabled = true; msg.textContent = "";
+  try {
+    const { error } = await sb.auth.updateUser({ password: a });
+    if (error) throw error;
+    $("#pwDlg").close(); endRecovery();
+    toast("새 비밀번호로 바꿨어요. 다른 기기에서 로그인할 때 새 비밀번호를 쓰세요.", null, null, 5000);
+  } catch (err) {
+    const m = String(err.message || "");
+    msg.textContent = /different from the old/i.test(m) ? "예전 비밀번호와 다르게 정해 주세요." :
+      /weak|short/i.test(m) ? "더 길거나 복잡한 비밀번호로 정해 주세요." : "바꾸지 못했습니다: " + m;
+  } finally { btn.disabled = false; }
+});
+
 $("#menuBtn").onclick = () => { $("#accountBox").hidden = !$("#accountBox").hidden; };
 $("#logoutBtn").onclick = async () => {
   if (outbox.length && !confirmLogout) { confirmLogout = true; toast("아직 보내지 못한 메모가 있습니다. 한 번 더 누르면 로그아웃합니다."); return; }
+  userLogout = true; lsSet("memo-logged-out", Date.now());   // v5.24: 직접 로그아웃한 것은 '풀렸다'고 안내하지 않음
   await sb.auth.signOut();
 };
-let confirmLogout = false;
+let confirmLogout = false, userLogout = false;
 
 sb.auth.onAuthStateChange((event, session) => {
   const u = session && session.user;
+  if (event === "PASSWORD_RECOVERY") pwRecovery = true;          // v5.24: 비밀번호 재설정 메일 링크로 들어옴
+  if (event === "TOKEN_REFRESHED" && u) touchSeen();
   if (u && u.id !== uid) start(u);
   else if (!u && uid) stop();
   else if (!u) showAuth();
+  if (pwRecovery && u) openPwDlg();
 });
 
-function showAuth() { $("#authView").hidden = false; $("#appView").hidden = true; }
+/* ---------------- v5.24: 로그인이 풀린 이유 안내 ----------------
+   · 직접 로그아웃 → 안내 없음
+   · 앱을 쓰는 중에 풀림 → 로그인 연장(토큰 갱신)에 실패
+   · 앱을 열 때 로그인 정보는 있었는데 풀림 → 여는 순간 연장에 실패
+   · 로그인 정보만 없음(메모 임시 보관은 남음) → 로그인 정보만 지워짐
+   · 이 기기 기록이 전혀 없음 → 처음 쓰는 기기이거나 사이트 데이터 전체가 지워진 경우(구분 불가라 안내 없음) */
+function touchSeen() { if (uid) lsSet("memo-last-seen", Date.now()); }
+function lastUid() {
+  let u = lsGet("memo-last-uid", null);
+  if (u) return u;
+  try {   // v5.23 이전에는 memo-last-uid가 없어서 메모 임시 보관 키로 찾음
+    for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (k && k.startsWith("memo-cache-")) return k.slice(11); }
+  } catch (e) {}
+  return null;
+}
+function authNotice() {
+  const box = $("#authLost");
+  const em = lsGet("memo-last-email", "");
+  if (em && !$("#aEmail").value) $("#aEmail").value = em;   // 이메일을 미리 채워 두면 저장된 비밀번호가 뜨기 쉬움
+  const last = lastUid();
+  if (lsGet("memo-logged-out", 0) || !last) { box.hidden = true; return; }
+  let lost = lsGet("memo-auth-lost", null);
+  if (!lost) { lost = { at: Date.now(), why: hadTokenAtStart ? "start" : "missing" }; lsSet("memo-auth-lost", lost); }
+  const WHY = {
+    running: "앱을 쓰는 중에 로그인 연장에 실패해서 로그아웃됐어요. 인터넷이 끊기거나 PC가 절전에서 깨어날 때 이럴 수 있어요.",
+    start: "앱을 여는 순간 로그인 연장에 실패했어요. PC가 오래 꺼져 있었거나 절전에서 깨어날 때 이럴 수 있어요.",
+    missing: "이 기기에서 로그인 정보만 지워졌어요. 메모 임시 보관은 남아 있어서 브라우저 데이터 전체가 지워진 건 아니에요. 로그인 연장 실패나 브라우저 정리 설정 때문일 수 있어요."
+  };
+  const seen = lsGet("memo-last-seen", 0);
+  const n = lsGet("memo-outbox-" + last, []).length;
+  box.innerHTML = `<b>로그인이 풀렸어요</b>
+    <p>${esc(WHY[lost.why] || WHY.missing)}</p>
+    <p class="al-time">확인한 때: ${esc(dateStr(lost.at))} ${esc(timeStr(lost.at))}${seen ? ` · 마지막으로 로그인돼 있던 때: ${esc(dateStr(seen))} ${esc(timeStr(seen))}` : ""}</p>
+    <p class="${n ? "al-warn" : "al-ok"}">${n ? `이 기기에 아직 서버로 보내지 못한 변경 ${n}건이 보관돼 있어요. 같은 계정으로 로그인하면 자동으로 보내요.` : "보내지 못한 메모는 없어요. 메모는 모두 서버에 있어요."}</p>`;
+  box.hidden = false;
+}
+
+function showAuth() { $("#authView").hidden = false; $("#appView").hidden = true; authNotice(); }
 function stop() {
+  if (!userLogout) lsSet("memo-auth-lost", { at: Date.now(), why: "running" });   // v5.24
+  userLogout = false;
   if (channel) { sb.removeChannel(channel); channel = null; }
   uid = null; memos = []; outbox = []; urlCache.clear(); confirmLogout = false;
   inlineId = null; inlineBase = null; editingId = null; editDraft = null;
@@ -156,6 +251,10 @@ function stop() {
 }
 function start(user) {
   uid = user.id;
+  // v5.24: 로그인 상태 기록 (로그인이 풀렸을 때 안내용)
+  try { localStorage.removeItem("memo-logged-out"); localStorage.removeItem("memo-auth-lost"); } catch (e) {}
+  lsSet("memo-last-uid", uid); if (user.email) lsSet("memo-last-email", user.email); touchSeen();
+  $("#authLost").hidden = true;
   $("#accEmail").textContent = user.email || "";
   $("#authView").hidden = true; $("#appView").hidden = false;
   memos = lsGet("memo-cache-" + uid, []);
@@ -289,7 +388,7 @@ async function flush() {
 }
 window.addEventListener("online", () => { syncDot(); flush(); load(); subscribe(); });
 window.addEventListener("offline", syncDot);
-document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && uid) { flush(); load(); } });
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && uid) { touchSeen(); flush(); load(); } });
 // PC 창으로 돌아오면 바로, 켜 둔 동안에는 30초마다 새 메모 확인
 window.addEventListener("focus", () => { if (uid && Date.now() - lastLoad > 3000) { flush(); load(); } });
 setInterval(() => { if (uid && document.visibilityState === "visible" && Date.now() - lastLoad > 25000) load(); }, 30000);
